@@ -14,6 +14,7 @@ import hashlib
 import re
 from collections.abc import Iterable, Sequence
 from typing import Any
+from urllib.parse import parse_qsl, unquote
 
 # Connection-string shapes we redact in plans/manifests/logs. We never store a raw
 # DSN; we store its scheme + a short hash so two runs against the same source are
@@ -21,6 +22,15 @@ from typing import Any
 _URL_RE = re.compile(r"^(?P<scheme>[a-zA-Z][a-zA-Z0-9+.\-]*)://")
 # Hosts that are safe to connect to without an explicit remote override.
 _LOCAL_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0", ""})
+# A libpq key/value DSN (``host=db password=pw dbname=app``) has no ``scheme://`` but can
+# still carry a host and a credential.
+_KV_DSN_RE = re.compile(r"(?:^|\s)(?:host|hostaddr|password|sslpassword)\s*=", re.IGNORECASE)
+_KV_SECRET_RE = re.compile(r"(?:^|\s)(?:ssl)?password\s*=", re.IGNORECASE)
+_KV_HOST_RE = re.compile(
+    r"(?:^|\s)(?P<key>hostaddr|host)\s*=\s*(?P<val>'(?:[^'\\]|\\.)*'|\S*)", re.IGNORECASE
+)
+# libpq URI query parameters that carry a credential.
+_SECRET_QUERY_KEYS = frozenset({"password", "sslpassword"})
 
 
 def hash_id(value: str) -> str:
@@ -64,48 +74,101 @@ def redact_connection_string(value: str) -> str:
 
     match = _URL_RE.match(value)
     if match is None:
-        return value
+        return "postgresql://<redacted>" if _KV_DSN_RE.search(value) else value
     return f"{match.group('scheme')}://<redacted>"
+
+
+def _split_hosts(value: str) -> list[str]:
+    """Splits a libpq host list (``h1:5432,h2``) into bare, percent-decoded hosts."""
+
+    hosts: list[str] = []
+    for entry in value.split(","):
+        entry = unquote(entry)
+        if entry.startswith("["):
+            end = entry.find("]")
+            hosts.append(entry[1:end] if end != -1 else entry[1:])
+        elif entry.startswith("/"):
+            hosts.append(entry)  # a Unix-socket directory
+        else:
+            hosts.append(entry.split(":", 1)[0])
+    return hosts
+
+
+def uri_query(value: str) -> dict[str, list[str]]:
+    """Returns the lower-cased query parameters of a ``scheme://`` URI (fragment dropped)."""
+
+    if _URL_RE.match(value) is None or "?" not in value:
+        return {}
+    query = value.split("?", 1)[1].split("#", 1)[0]
+    params: dict[str, list[str]] = {}
+    for key, val in parse_qsl(query, keep_blank_values=True):
+        params.setdefault(key.lower(), []).append(val)
+    return params
+
+
+def has_inline_secret(value: str) -> bool:
+    """True when a connection string carries a credential (userinfo or ``password=``)."""
+
+    match = _URL_RE.match(value)
+    if match is None:
+        return _KV_SECRET_RE.search(value) is not None
+    return "@" in value or any(k in _SECRET_QUERY_KEYS for k in uri_query(value))
+
+
+def _uri_hosts(value: str) -> tuple[list[str], list[str], list[str]]:
+    """Returns the (authority, ``?host=``, ``?hostaddr=``) host lists of a URI."""
+
+    match = _URL_RE.match(value)
+    assert match is not None
+    authority = re.split(r"[/?#]", value[match.end() :], maxsplit=1)[0]
+    if "@" in authority:
+        authority = authority.rsplit("@", 1)[1]
+    params = uri_query(value)
+    return (
+        _split_hosts(authority),
+        [h for v in params.get("host", []) for h in _split_hosts(v)],
+        [h for v in params.get("hostaddr", []) for h in _split_hosts(v)],
+    )
 
 
 def connection_host(value: str) -> str | None:
     """Extracts the host from a URL-style connection string, if present.
 
     Returns ``None`` for a non-URL value (a path/name) and for a URL with no host.
-    Used only to decide local vs remote; the host itself is never written to a
-    report.
+    A libpq ``?host=`` / ``?hostaddr=`` query parameter overrides an empty or local
+    authority, and a multi-host list is returned comma-joined. Used only to decide
+    local vs remote; the host itself is never written to a report.
     """
 
-    match = _URL_RE.match(value)
-    if match is None:
+    if _URL_RE.match(value) is None:
         return None
-    rest = value[match.end() :]
-    # Drop any path/query so we look only at the authority section.
-    authority = re.split(r"[/?#]", rest, maxsplit=1)[0]
-    # Strip credentials: everything up to and including the last '@'.
-    if "@" in authority:
-        authority = authority.rsplit("@", 1)[1]
-    # An IPv6 literal is bracketed: [::1]:5432.
-    if authority.startswith("["):
-        end = authority.find("]")
-        if end != -1:
-            return authority[1:end]
-    host = authority.split(":", 1)[0]
-    return host or None
+    authority, host_q, addr_q = _uri_hosts(value)
+    hosts = host_q or addr_q or authority
+    joined = ",".join(hosts)
+    return joined if joined.strip(",") else None
 
 
 def is_local_source(value: str) -> bool:
     """Returns True when a source is local (a filesystem path or a loopback host).
 
-    A non-URL value is always local (a path/collection name on this machine). A
-    URL is local only when its host is loopback. This is the gate the direct
-    pgvector path uses before connecting without ``--allow-remote-source``.
+    A non-URL value is a path/collection name on this machine, except a libpq
+    key/value DSN, whose ``host=`` / ``hostaddr=`` entries are checked. A URL is local
+    only when *every* host it names (authority, ``?host=``, ``?hostaddr=``, including
+    each entry of a comma-separated list) is loopback or a Unix-socket directory. This
+    is the gate the direct pgvector path uses before connecting without
+    ``--allow-remote-source``.
     """
 
-    host = connection_host(value)
-    if host is None:
-        return True
-    return host.lower() in _LOCAL_HOSTS
+    if _URL_RE.match(value) is None:
+        hosts: list[str] = []
+        for m in _KV_HOST_RE.finditer(value):
+            hosts.extend(_split_hosts(m.group("val").strip("'")))
+        return all(_is_local_host(h) for h in hosts)
+    return all(_is_local_host(h) for hs in _uri_hosts(value) for h in hs)
+
+
+def _is_local_host(host: str) -> bool:
+    return host.lower() in _LOCAL_HOSTS or host.startswith("/")
 
 
 def assert_payload_free(report: Any, *, where: str = "report") -> None:
