@@ -94,6 +94,82 @@ def test_is_local_source_gates_remote_hosts():
     assert is_local_source("postgresql://prod.db.example.com/app") is False
 
 
+@pytest.mark.parametrize(
+    ("dsn", "host", "local"),
+    [
+        ("postgresql:///app?host=prod.db.example.com", "prod.db.example.com", False),
+        ("postgresql://localhost/app?host=prod.db.example.com", "prod.db.example.com", False),
+        ("postgresql:///app?host=/var/run/postgresql", "/var/run/postgresql", True),
+        ("postgresql:///app?host=%2Fvar%2Frun%2Fpostgresql", "/var/run/postgresql", True),
+        ("postgresql:///app?host=localhost,prod.db.example.com", None, False),
+        ("postgresql://localhost,prod.db.example.com/app", None, False),
+        ("postgresql:///app?hostaddr=203.0.113.10", "203.0.113.10", False),
+        ("postgresql:///app?hostaddr=127.0.0.1", "127.0.0.1", True),
+        ("postgresql://localhost/app?host=localhost&hostaddr=203.0.113.10", None, False),
+        ("postgresql:///app?HOST=prod.db.example.com", "prod.db.example.com", False),
+        ("postgresql://localhost/app?sslmode=require#host=prod.example.com", "localhost", True),
+        ("host=prod.db.example.com dbname=app", None, False),
+        ("host=localhost dbname=app", None, True),
+    ],
+)
+def test_libpq_query_host_overrides_gate_remote_sources(dsn, host, local):
+    """``?host=`` / ``?hostaddr=`` and multi-host lists decide local vs remote."""
+
+    assert is_local_source(dsn) is local
+    if host is not None:
+        assert connection_host(dsn) == host
+
+
+def test_redact_connection_string_hides_query_and_keyvalue_credentials():
+    """A password in a URI query or a key/value DSN never survives redaction."""
+
+    for dsn in (
+        "postgresql://localhost/app?user=u&password=hunter2",
+        "postgresql://localhost/app?password=hunter2",
+    ):
+        assert "hunter2" not in redact_connection_string(dsn)
+    assert "hunter2" not in redact_connection_string("host=localhost password=hunter2")
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "postgresql://localhost/app?user=u&password=hunter2",
+        "postgresql://localhost/app?password=hunter2",
+        "postgresql://localhost/app?PassWord=hunter2",
+        "postgresql://localhost/app?sslpassword=hunter2",
+        "postgresql:///app?host=prod.db.example.com&user=u",
+        "host=localhost password=hunter2",
+        "host=prod.db.example.com dbname=app",
+    ],
+)
+def test_source_options_never_store_credentialed_or_remote_dsn(location):
+    """A DSN with a query password or a remote host is kept out of the JSON plan."""
+
+    from lodedb.local.migrate.runner import _source_options
+
+    options = _source_options(location=location, collection=None, table="t", embedding_dim=3)
+    assert options["location"] == ""
+    assert options["location_required"] is True
+    assert "hunter2" not in repr(options)
+    assert "prod.db.example.com" not in repr(options)
+
+
+def test_source_options_keep_plain_local_dsn():
+    """A local, credential-free DSN is still stored so ``run`` can re-open it."""
+
+    from lodedb.local.migrate.runner import _source_options
+
+    options = _source_options(
+        location="postgresql://localhost/app?sslmode=require",
+        collection=None,
+        table="t",
+        embedding_dim=3,
+    )
+    assert options["location"] == "postgresql://localhost/app?sslmode=require"
+    assert options["location_required"] is False
+
+
 def test_assert_payload_free_flags_banned_keys():
     """The payload-free guard catches a leaked raw-text/credential key."""
 
