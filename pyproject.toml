@@ -65,7 +65,7 @@ embeddings = ["onnxruntime>=1.20.0,<2", "transformers>=4.40.0,<5"]
 # PyTorch embedding tier: the sentence-transformers runtime used as the fallback when a model's
 # ONNX graph is unavailable, by the CLIP preset, and by device="mps". Pulls torch. Combine with
 # the ONNX default via lodedb[embeddings,torch].
-torch = ["sentence-transformers>=3.0.0,<5"]
+torch = ["sentence-transformers>=3.0.0,<6"]
 # Opt-in GPU-resident exact scan on CUDA hosts (gpu_turbovec); absent CUDA, LodeDB uses
 # the CPU scan. cupy wheels are Linux/CUDA-only, so this resolves to nothing elsewhere.
 gpu = ["cupy-cuda12x>=13.0.0; platform_system == 'Linux'"]
