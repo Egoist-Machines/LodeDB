@@ -242,13 +242,18 @@ def _source_options(
     plan, like the Markdown plan and the manifest, free of credentials.
     """
 
-    from lodedb.local.migrate.report import is_local_source, redact_connection_string
-
-    secret = location.startswith(("postgres://", "postgresql://")) and not is_local_source(
-        location
+    from lodedb.local.migrate.report import (
+        has_inline_secret,
+        is_local_source,
+        redact_connection_string,
     )
-    # A credentialed URL (any user:pw@) is secret even when local.
-    if "@" in location and "://" in location:
+
+    is_pg_dsn = location.startswith(("postgres://", "postgresql://")) or (
+        "://" not in location and redact_connection_string(location) != location
+    )
+    secret = is_pg_dsn and not is_local_source(location)
+    # A credentialed URL (user:pw@ or ?password=) is secret even when local.
+    if has_inline_secret(location):
         secret = True
     return {
         "location": "" if secret else location,
