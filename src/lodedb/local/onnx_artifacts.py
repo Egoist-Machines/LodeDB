@@ -23,13 +23,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import shutil
 import subprocess
 import sys
+import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
+from typing import IO
 
 from lodedb.engine._atomic_io import durable_replace
 
@@ -53,7 +56,13 @@ _TOKENIZER_SUFFIXES = {".json", ".txt", ".model"}
 _CACHE_MANIFEST_NAME = "artifact.json"
 _CACHE_SCHEMA_VERSION = 1
 _DEFAULT_ONNX_EXPORT_TIMEOUT_SECONDS = 30 * 60
+_DEFAULT_ONNX_LOCK_TIMEOUT_SECONDS = 30 * 60
 _ONNX_CACHE_VERIFY_ENV = "LODEDB_ONNX_CACHE_VERIFY"
+_ONNX_LOCK_TIMEOUT_ENV = "LODEDB_ONNX_LOCK_TIMEOUT_SECONDS"
+_LOCK_WAIT_LOG_INTERVAL_SECONDS = 10.0
+_LOCK_POLL_INTERVAL_SECONDS = 0.1
+
+logger = logging.getLogger("lodedb.local.onnx_artifacts")
 
 
 class OnnxMaterializationError(RuntimeError):
@@ -115,11 +124,26 @@ def materialize_onnx_model(model_name: str) -> OnnxArtifact:
         raise ValueError("model_name is required")
     cache_dir = _model_cache_dir(model_name)
 
+    # Cache hits need no cross-process lock: the manifest is written via a sibling
+    # tempfile + `os.replace` (see :func:`_write_json_atomic`), so a published
+    # manifest already names a fully-written model file. Taking the lock here would
+    # make every warm `lodedb mcp` launch queue behind any sibling process still
+    # stuck inside the lock, which is exactly the hang reported in #136.
+    cached = _load_cached_artifact(model_name, cache_dir)
+    if cached is not None:
+        return cached
+
     with _OnnxCacheLock(_cache_lock_path(cache_dir)):
+        # Re-check under the lock: a concurrent writer may have just committed.
         cached = _load_cached_artifact(model_name, cache_dir)
         if cached is not None:
             return cached
 
+        logger.warning(
+            "Materializing ONNX artifact for %r into %s (first-time build can take a minute).",
+            model_name,
+            cache_dir,
+        )
         snapshot = _try_snapshot(model_name, cache_dir)
         if snapshot is not None:
             return snapshot
@@ -128,43 +152,110 @@ def materialize_onnx_model(model_name: str) -> OnnxArtifact:
 
 
 class _OnnxCacheLock:
-    """Small cross-process lock around one model cache materialization."""
+    """Bounded cross-process lock around one model cache materialization.
 
-    def __init__(self, path: Path) -> None:
+    An unbounded ``fcntl.flock(..., LOCK_EX)`` held by a stale sibling process
+    (e.g. a previous ``lodedb mcp`` still inside :func:`materialize_onnx_model`)
+    makes every later MCP launch look like a dead server, since stdio-transport
+    servers are silent until they answer ``initialize`` on stdout. Instead, poll
+    for the exclusive lock non-blockingly, log a waiting heartbeat to the
+    ``lodedb.local.onnx_artifacts`` logger (stderr by default), and raise
+    :class:`OnnxMaterializationError` naming the lock path once
+    ``timeout_seconds`` elapses so the caller fails loudly instead of hanging.
+    """
+
+    def __init__(self, path: Path, timeout_seconds: float | None = None) -> None:
         self.path = path
-        self._handle = None
+        self.timeout_seconds = (
+            _onnx_lock_timeout_seconds() if timeout_seconds is None else float(timeout_seconds)
+        )
+        if self.timeout_seconds <= 0:
+            raise ValueError("timeout_seconds must be greater than zero")
+        self._handle: IO[bytes] | None = None
 
     def __enter__(self) -> _OnnxCacheLock:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         handle = self.path.open("a+b")
-        handle.write(b"\0")
-        handle.flush()
-        handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+        try:
+            handle.write(b"\0")
+            handle.flush()
+            handle.seek(0)
+            self._acquire(handle)
+        except BaseException:
+            handle.close()
+            raise
         self._handle = handle
         return self
 
     def __exit__(self, *exc: object) -> None:
-        if self._handle is None:
+        handle = self._handle
+        if handle is None:
             return
-        if os.name == "nt":
-            import msvcrt
-
-            self._handle.seek(0)
-            msvcrt.locking(self._handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(self._handle.fileno(), fcntl.LOCK_UN)
-        self._handle.close()
         self._handle = None
+        try:
+            _release_file_lock(handle)
+        finally:
+            handle.close()
+
+    def _acquire(self, handle: IO[bytes]) -> None:
+        deadline = time.monotonic() + self.timeout_seconds
+        next_log_at = time.monotonic() + _LOCK_WAIT_LOG_INTERVAL_SECONDS
+        waited = False
+        while True:
+            try:
+                _try_acquire_file_lock(handle)
+            except BlockingIOError:
+                now = time.monotonic()
+                if now >= deadline:
+                    raise OnnxMaterializationError(
+                        f"Timed out after {self.timeout_seconds:.0f}s waiting for ONNX "
+                        f"cache lock {self.path}. Another process is likely still "
+                        f"materializing — check for stale `lodedb mcp` processes "
+                        f"(`pgrep -af 'lodedb mcp'`) or raise "
+                        f"{_ONNX_LOCK_TIMEOUT_ENV}."
+                    ) from None
+                if now >= next_log_at:
+                    logger.warning(
+                        "Waiting on ONNX cache lock %s (another process is materializing).",
+                        self.path,
+                    )
+                    waited = True
+                    next_log_at = now + _LOCK_WAIT_LOG_INTERVAL_SECONDS
+                time.sleep(_LOCK_POLL_INTERVAL_SECONDS)
+            else:
+                if waited:
+                    logger.warning("Acquired ONNX cache lock %s", self.path)
+                return
+
+
+def _try_acquire_file_lock(handle: IO[bytes]) -> None:
+    """Attempts a non-blocking exclusive lock; raises :class:`BlockingIOError` if contended."""
+
+    if os.name == "nt":
+        import msvcrt
+
+        try:
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        except OSError as exc:  # msvcrt raises OSError when the lock is held
+            raise BlockingIOError(str(exc)) from exc
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+
+
+def _release_file_lock(handle: IO[bytes]) -> None:
+    """Releases the exclusive lock taken by :func:`_try_acquire_file_lock`."""
+
+    if os.name == "nt":
+        import msvcrt
+
+        handle.seek(0)
+        msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+
+        fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
 
 
 def _cache_lock_path(cache_dir: Path) -> Path:
@@ -372,6 +463,19 @@ def _onnx_export_timeout_seconds() -> float:
         raise ValueError("LODEDB_ONNX_EXPORT_TIMEOUT_SECONDS must be a number") from exc
     if timeout <= 0:
         raise ValueError("LODEDB_ONNX_EXPORT_TIMEOUT_SECONDS must be greater than zero")
+    return timeout
+
+
+def _onnx_lock_timeout_seconds() -> float:
+    value = os.environ.get(_ONNX_LOCK_TIMEOUT_ENV)
+    if value is None or value.strip() == "":
+        return float(_DEFAULT_ONNX_LOCK_TIMEOUT_SECONDS)
+    try:
+        timeout = float(value)
+    except ValueError as exc:
+        raise ValueError(f"{_ONNX_LOCK_TIMEOUT_ENV} must be a number") from exc
+    if timeout <= 0:
+        raise ValueError(f"{_ONNX_LOCK_TIMEOUT_ENV} must be greater than zero")
     return timeout
 
 
